@@ -7,13 +7,123 @@ import pickle
 import time
 
 import datasets
+from numpy.typing import NDArray
 import onnxruntime
 import torch
 from transformers import AutoModelForCausalLM, GenerationConfig, NllbTokenizer, T5Tokenizer, AutoTokenizer, AutoConfig, PreTrainedTokenizerBase, GemmaTokenizer, HunYuanDenseV1ForCausalLM, HunYuanDenseV1Model
 from strsimpy.normalized_levenshtein import NormalizedLevenshtein
 import numpy as np
+from onnxruntime_extensions import get_library_path
 
 from hy_mt_optimum_exporter import GPTQConfigDict
+
+WHISPER_LANGUAGES = [
+    "en",
+    "zh",
+    "de",
+    "es",
+    "ru",
+    "ko",
+    "fr",
+    "ja",
+    "pt",
+    "tr",
+    "pl",
+    "ca",
+    "nl",
+    "ar",
+    "sv",
+    "it",
+    "id",
+    "hi",
+    "fi",
+    "vi",
+    "he",
+    "uk",
+    "el",
+    "ms",
+    "cs",
+    "ro",
+    "da",
+    "hu",
+    "ta",
+    "no",
+    "th",
+    "ur",
+    "hr",
+    "bg",
+    "lt",
+    "la",
+    "mi",
+    "ml",
+    "cy",
+    "sk",
+    "te",
+    "fa",
+    "lv",
+    "bn",
+    "sr",
+    "az",
+    "sl",
+    "kn",
+    "et",
+    "mk",
+    "br",
+    "eu",
+    "is",
+    "hy",
+    "ne",
+    "mn",
+    "bs",
+    "kk",
+    "sq",
+    "sw",
+    "gl",
+    "mr",
+    "pa",
+    "si",
+    "km",
+    "sn",
+    "yo",
+    "so",
+    "af",
+    "oc",
+    "ka",
+    "be",
+    "tg",
+    "sd",
+    "gu",
+    "am",
+    "yi",
+    "lo",
+    "uz",
+    "fo",
+    "ht",
+    "ps",
+    "tk",
+    "nn",
+    "mt",
+    "sa",
+    "lb",
+    "my",
+    "bo",
+    "tl",
+    "mg",
+    "as",
+    "tt",
+    "haw",
+    "ln",
+    "ha",
+    "ba",
+    "jw",
+    "su",
+    "yue"
+]
+
+WHISPER_START_TOKEN_ID = 50258
+WHISPER_TRANSCRIBE_TOKEN_ID = 50359
+WHISPER_NO_TIMESTAMPS_TOKEN_ID = 50363
+
 
 
 class TranslationCache:
@@ -60,7 +170,35 @@ class TranslationCache:
             text
         ]).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
-    
+
+    def make_cache_key_whisper(
+        self,
+        audio_data: NDArray[np.float32],
+        lang,
+        sample_rate,
+        initializer_path,
+        encoder_path,
+        decoder_path,
+        cache_initializer_path,
+        detokenizer_path):
+
+        payload = "\n".join([
+            "whisper_v1", 
+            lang,
+            str(sample_rate),
+            str(initializer_path),
+            str(encoder_path),
+            str(decoder_path),
+            str(cache_initializer_path),
+            str(detokenizer_path)
+        ]).encode("utf-8")
+
+        h = hashlib.sha256()
+        h.update(payload)
+        h.update(b"\x00")
+        h.update(memoryview(audio_data).cast("B"))
+
+        return h.hexdigest()
 
     # private helpers
     def _load_from_file(self):
@@ -98,6 +236,7 @@ class TranslationCache:
 
 
 translation_cache = TranslationCache(max_items=50000, ttl_s=float('inf'), save_cache_to_file=False)
+transcription_cache = TranslationCache(max_items=50000, ttl_s=float('inf'), save_cache_to_file=False)
 
 def onnx_execution(text, src_lang, tgt_lang):
     # caricamento encoder session
@@ -1140,10 +1279,11 @@ def onnx_execution_hy_cache(text, src_lang, tgt_lang,
         decoder_time = decoder_time + (time.time() - d_time)
 
         total_input_len = total_input_len + 1
-        logits = decoderOutput[0][0][-1]  
+        logits = decoderOutput[0][0][-1] 
         out = logits.argmax()
         if(out == eot_id): break
         result.append(out)
+
         if(log):
             #print(tokenizer.decode(result))
             print(tokenizer.decode(out), end="", flush=True)  # _convert_id_to_token(out)
@@ -1245,6 +1385,202 @@ def execute_decoder_only_hf(text, src_lang, tgt_lang,
     if(cacheResults):
         translation_cache.set(key, out_text)
     return out_text
+
+
+def onnx_execution_whisper_cache_reduced_ram(audio_data: NDArray[np.float64] | NDArray[np.float32], lang: str, sample_rate: int,
+                                     initializer_path="onnx/Whisper/Optimum/ReducedRam/Whisper_initializer.onnx",
+                                     encoder_path="onnx/Whisper/Optimum/encoder_model.onnx",
+                                     decoder_path="onnx/Whisper/Optimum/decoder_with_past_model.onnx",
+                                     cache_initializer_path="onnx/Whisper/Optimum/ReducedRam/Whisper_cache_initializer.onnx",
+                                     detokenizer_path="onnx/Whisper/Optimum/ReducedRam/Whisper_detokenizer.onnx",
+                                     initializer_session:onnxruntime.InferenceSession|None=None,
+                                     encoder_session:onnxruntime.InferenceSession|None=None,
+                                     decoder_session:onnxruntime.InferenceSession|None=None,
+                                     cache_initializer_session:onnxruntime.InferenceSession|None=None,
+                                     detokenizer_session:onnxruntime.InferenceSession|None=None,
+                                     log=True, profiling=False, cacheResults=False):
+    init_time = time.time()
+
+    initializer_time_count = 0
+    encoder_time_count = 0
+    decoder_time_count = 0
+    cache_initializer_time_count = 0
+
+    if(initializer_session is not None):
+        initializer_path = initializer_session._model_path
+
+    if(encoder_session is not None):
+        encoder_path = encoder_session._model_path
+
+    if(decoder_session is not None):
+        decoder_path = decoder_session._model_path
+
+    if(cache_initializer_session is not None):
+        cache_initializer_path = cache_initializer_session._model_path
+
+    if(detokenizer_session is not None):
+        detokenizer_path = detokenizer_session._model_path
+
+
+    # preparing encoder inputs
+    pcm = np.ascontiguousarray(audio_data, dtype=np.float32)
+    audio_tensor = pcm.reshape(1, -1)
+
+    # checking results cache
+    if(cacheResults):
+        key = transcription_cache.make_cache_key_whisper(
+            pcm,
+            lang,
+            sample_rate,
+            initializer_path,
+            encoder_path,
+            decoder_path,
+            cache_initializer_path,
+            detokenizer_path
+        )
+
+        cached = transcription_cache.get(key)
+        if cached is not None:
+            return cached
+    
+
+    # sessions loading
+    providers = ['CPUExecutionProvider']  # 'ROCMExecutionProvider',
+    sess_options = onnxruntime.SessionOptions()
+    sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED    #ORT_DISABLE_ALL
+    sess_options.register_custom_ops_library(get_library_path())
+    sess_options.enable_profiling = profiling
+    
+    if(initializer_session is None):
+        initializer_session = onnxruntime.InferenceSession(Path(initializer_path), sess_options=sess_options, providers=providers)
+    if(encoder_session is None):
+        encoder_session = onnxruntime.InferenceSession(Path(encoder_path), sess_options=sess_options, providers=providers)
+    if(decoder_session is None):
+        decoder_session = onnxruntime.InferenceSession(Path(decoder_path), sess_options=sess_options, providers=providers)
+    if(cache_initializer_session is None):
+        cache_initializer_session = onnxruntime.InferenceSession(Path(cache_initializer_path), sess_options=sess_options, providers=providers)
+    if(detokenizer_session is None):
+        detokenizer_session = onnxruntime.InferenceSession(Path(detokenizer_path), sess_options=sess_options, providers=providers)
+    
+
+    # encoder execution
+    embed_time = time.time()
+    encoder_input_ids = initializer_session.run(["log_mel"], {"audio_pcm": audio_tensor})[0]
+    initializer_time_count = time.time() - embed_time
+    encoder_time = time.time()
+    encoderOuput = encoder_session.run(["last_hidden_state"], {"input_features": encoder_input_ids})
+    encoder_time_count = time.time() - encoder_time
+
+    # preparing decoder inputs
+    languageId = getWhisperLanguageId(lang)
+    if(languageId == -1): raise Exception("Language unknown")
+    decoder_input_ids = torch.tensor([[WHISPER_START_TOKEN_ID, languageId, WHISPER_TRANSCRIBE_TOKEN_ID, WHISPER_NO_TIMESTAMPS_TOKEN_ID]], dtype=torch.int64).numpy()
+    out = -1
+    result = []
+
+    output_names = []
+    for i in range(12):
+        output_names.append("present."+str(i)+".encoder.key")
+        output_names.append("present."+str(i)+".encoder.value")
+
+    # cache initializer execution
+    initializer_time = time.time()
+    initialDecoderOutput = cache_initializer_session.run(output_names, {"encoder_hidden_states": encoderOuput[0]})  #
+    cache_initializer_time_count = time.time() - initializer_time
+    #decoderOutput = initialDecoderOutput
+
+    # first execution using only decoder with past
+    output_names = ["logits"]
+    for i in range(12):
+        output_names.append("present."+str(i)+".decoder.key")
+        output_names.append("present."+str(i)+".decoder.value")
+
+    input_feed = {"input_ids": decoder_input_ids}
+    count = 0
+    for i in range(12):
+        input_feed["past_key_values."+str(i)+".decoder.key"] = torch.zeros(1, 12, 0, 64, dtype=torch.float32).numpy()
+        input_feed["past_key_values."+str(i)+".decoder.value"] = torch.zeros(1, 12, 0, 64, dtype=torch.float32).numpy()
+        input_feed["past_key_values."+str(i)+".encoder.key"] = initialDecoderOutput[count]
+        count = count+1
+        input_feed["past_key_values."+str(i)+".encoder.value"] = initialDecoderOutput[count]
+        count = count+1
+
+    decoder_time = time.time()
+    decoderOutput = decoder_session.run(output_names, input_feed)
+    decoder_time_count = time.time() - decoder_time
+
+    '''print("Initial input IDs:", decoder_input_ids)
+    print("Initial logits shape:", decoderOutput[0].shape)
+    print("Initial predicted tokens:", decoderOutput[0][0].argmax(axis=-1))
+    print("Initial cache shape:", decoderOutput[1].shape)'''
+
+    test = decoderOutput[0][0][-1]
+    out = test.argmax()
+    result.append(out)
+    # preparing decoder inputs for the next iteration
+    decoder_input_ids = torch.tensor([[out]], dtype=torch.int64).numpy()  # the result is used as the sole input_id for the next iteration
+    if(log):
+        detokenizer_result = detokenizer_session.run(["str"], {"sequences": torch.tensor([[result]], dtype=torch.int32).numpy()})
+        print(detokenizer_result[0][0][0]+"\n")
+
+    while(out != 50257):
+        if(len(result) >= len(encoder_input_ids[0])*30):
+            print("Decoder timeout")
+            raise Exception("Decoder timeout")
+        
+        input_feed = {"input_ids": decoder_input_ids}
+        count = 1
+        initializer_count = 0
+        for i in range(12):
+            input_feed["past_key_values."+str(i)+".decoder.key"] = decoderOutput[count]
+            count = count+1
+            input_feed["past_key_values."+str(i)+".decoder.value"] = decoderOutput[count]
+            count = count+1
+            input_feed["past_key_values."+str(i)+".encoder.key"] = initialDecoderOutput[initializer_count]
+            initializer_count = initializer_count+1
+            input_feed["past_key_values."+str(i)+".encoder.value"] = initialDecoderOutput[initializer_count]
+            initializer_count = initializer_count+1
+
+        # decoder with cache execution
+        decoder_time = time.time()
+        decoderOutput = decoder_session.run(output_names, input_feed)
+        decoder_time_count = decoder_time_count + (time.time() - decoder_time)
+
+        test = decoderOutput[0][0][-1]
+        out = test.argmax()
+        result.append(out)
+        # preparing decoder inputs for the next iteration
+        decoder_input_ids = torch.tensor([[out]], dtype=torch.int64).numpy()  # the result is used as the sole input_id for the next iteration
+        if(log):
+            detokenizer_result = detokenizer_session.run(["str"], {"sequences": torch.tensor([[result]], dtype=torch.int32).numpy()})
+            print(detokenizer_result[0][0][0]+"\n")
+
+        '''logits = decoderOutput[0]
+        print("Logits shape:", logits.shape)
+        print("Predicted tokens:", logits[0].argmax(axis=-1))
+        print("Selected token:", out)'''
+
+    if(log):
+        print("Execution done in: " + str(time.time() - init_time) + " s")
+        print("Execution embed done in: " + str(initializer_time_count) + " s")
+        print("Execution encoder done in: " + str(encoder_time_count) + " s")
+        print("Execution decoder done in: " + str(decoder_time_count) + " s")
+        print("Execution cache initializer done in: " + str(cache_initializer_time_count) + " s")
+
+    detokenizer_result = detokenizer_session.run(["str"], {"sequences": torch.tensor([[result]], dtype=torch.int32).numpy()})
+    out_text = detokenizer_result[0][0][0]
+
+    if(cacheResults):
+        transcription_cache.set(key, out_text)
+
+    return out_text
+
+
+def getWhisperLanguageId(lang: str):
+    for index, content in enumerate(WHISPER_LANGUAGES):
+        if(content == lang):
+            return WHISPER_START_TOKEN_ID + index + 1
+    return -1
 
 
 class ModelType(enum.Enum):

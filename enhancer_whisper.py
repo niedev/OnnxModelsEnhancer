@@ -1,10 +1,23 @@
 
 
+import copy
 import os
 from pathlib import Path
+import numpy
+from numpy.typing import NDArray
 import onnx
 import optimum.exporters.onnx
 from transformers import WhisperForConditionalGeneration
+from onnxruntime.quantization import (
+    QuantType,
+    matmul_nbits_quantizer,
+    quant_utils,
+    quantize,
+    quantize_dynamic
+)
+import onnx_execution
+
+from os import PathLike
 
 
 def convert_whisper_cache_optimum():
@@ -146,15 +159,212 @@ def create_whisper_cache_initializer(decoder_path="onnx/Whisper/Optimum/decoder_
         onnx.checker.check_model(model_path_out)
 
 
+
 # here should be inserted the method `adapt_whisper_to_walkie_talkie_mode`, this is the method that will generate the `Whisper_initializer.onnx`
 # and `Whisper_detokenizer.onnx` models (neither of which can be quantized).
 # These components will be extracted from a specific model called `whisper_cpu_int8_quality_fast.onnx`—likely the whisper model created using Microsoft Olive.
 # We need to decide whether to include these models directly in the repository for now (bypassing the generation script)
 # or to generate them here and importing or generating the Olive-based model as an input.
 
-# quantization (da fare)
+
+
+def quantize_whisper_4bit(qdq = False, quality=False, outputFolder = "onnx/Whisper/Optimum/ReducedRam/Quantized/"):
+    accuracy_level = 4
+    quant_config = matmul_nbits_quantizer.DefaultWeightOnlyQuantConfig(
+        block_size=128, # 2's exponential and >= 16 (128)
+        is_symmetric=False, # if true, quantize to Int4. otherwise, quantize to uint4.
+        accuracy_level=4, # used by MatMulNbits, see https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#attributes-35,
+        quant_format = quant_utils.QuantFormat.QDQ if qdq else quant_utils.QuantFormat.QOperator,
+        op_types_to_quantize={"MatMul", "Gather"})
+    
+    quant_config_int8 = copy.deepcopy(quant_config)
+    quant_config_int8.bits = 8
+
+    quant_config_hqq = matmul_nbits_quantizer.HQQWeightOnlyQuantConfig()  #op_types_to_quantize={"MatMul", "Gather"} (Gather non è supportato con HQQ)
+
+    os.makedirs(outputFolder, exist_ok=True)
+
+    #quantization of encoder
+    model_fp32_path="onnx/Whisper/Optimum/encoder_model.onnx"
+    model_int4_path=outputFolder + "whisper_encoder_4bit.onnx"
+    if(not Path(model_int4_path).is_file()):
+        _quantize_weight_only(model_fp32_path, model_int4_path, quant_config, get_DenseReluDense_nodes(model_fp32_path) if quality else None, accuracy_level, False)
+        if(quality):
+            _quantize_weight_only(model_int4_path, model_int4_path, quant_config_int8)
+        #set_model_matmul_accuracy_level(model_int4_path, model_int4_path, accuracy_level)
+
+
+    #quantization of decoder
+    model_fp32_path="onnx/Whisper/Optimum/decoder_with_past_model.onnx"
+    model_int4_path=outputFolder + "whisper_decoder_4bit.onnx"
+
+    if(not Path(model_int4_path).is_file()):
+        _quantize_weight_only(model_fp32_path, model_int4_path, quant_config, get_DenseReluDense_nodes(model_fp32_path) if quality else None, accuracy_level, False)
+        if(quality):
+            _quantize_weight_only(model_int4_path, model_int4_path, quant_config_int8)
+        #set_model_matmul_accuracy_level(model_int4_path, model_int4_path, accuracy_level)
+
+
+    #quantization of cache init
+    model_fp32_path="onnx/Whisper/Optimum/ReducedRam/Whisper_cache_initializer.onnx"
+    model_int4_path=outputFolder + "whisper_cache_initializer_4bit.onnx"
+
+    if(not Path(model_int4_path).is_file()):
+        _quantize_weight_only(model_fp32_path, model_int4_path, quant_config, None, accuracy_level)
+        #set_model_matmul_accuracy_level(model_int4_path, model_int4_path, accuracy_level)
+    
+    print("\n\nFinal models saved in "+outputFolder)
+
+
+
+
+
+def quantize_whisper_8bit(quality = False, weightOnly = False, qdq = False, outputFolder = "onnx/Whisper/Optimum/ReducedRam/Quantized/Int8/"):
+    accuracy_level = 4
+
+    quant_config = matmul_nbits_quantizer.DefaultWeightOnlyQuantConfig(
+        block_size=128, # 2's exponential and >= 16 (128)
+        is_symmetric=False, # if true, quantize to Int4. otherwise, quantize to uint4.
+        accuracy_level=accuracy_level, # used by MatMulNbits, see https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#attributes-35,
+        quant_format = quant_utils.QuantFormat.QDQ if qdq else quant_utils.QuantFormat.QOperator,
+        op_types_to_quantize={"MatMul", "Gather"},
+        bits=8)
+
+    quant_config_hqq = matmul_nbits_quantizer.HQQWeightOnlyQuantConfig()  #op_types_to_quantize={"MatMul", "Gather"} (Gather non è supportato con HQQ)
+
+    os.makedirs(outputFolder, exist_ok=True)
+
+    #quantization of encoder
+    model_fp32_path="onnx/Whisper/Optimum/encoder_model.onnx"
+    model_int8_path= outputFolder + "whisper_encoder_8bit.onnx"
+    if(not Path(model_int8_path).is_file()):
+        nodes_to_exclude = []
+        if(quality):
+            nodes_to_exclude = get_DenseReluDense_nodes("onnx/whisper/Optimum_Cache_Optimized/ReducedRam/encoder_model.onnx")
+        if(not weightOnly):
+            _quantize_dynamic_int8(model_fp32_path, model_int8_path, nodes_to_exclude)
+        else:
+            _quantize_weight_only(model_fp32_path, model_int8_path, quant_config, nodes_to_exclude, accuracy_level)
+
+
+    #quantization of decoder
+    model_fp32_path="onnx/Whisper/Optimum/decoder_with_past_model.onnx"
+    model_int8_path= outputFolder + "whisper_decoder_8bit.onnx"
+
+    if(not Path(model_int8_path).is_file()):
+        if(not weightOnly):
+            _quantize_dynamic_int8(model_fp32_path, model_int8_path)
+        else:
+            _quantize_weight_only(model_fp32_path, model_int8_path, quant_config, None, accuracy_level)
+
+
+    #quantization of cache init
+    model_fp32_path="onnx/Whisper/Optimum/ReducedRam/Whisper_cache_initializer.onnx"
+    model_int8_path= outputFolder + "whisper_cache_initializer_8bit.onnx"
+
+    if(not Path(model_int8_path).is_file()):
+        if(not weightOnly):
+            _quantize_dynamic_int8(model_fp32_path, model_int8_path)
+        else:
+            _quantize_weight_only(model_fp32_path, model_int8_path, quant_config, None, accuracy_level)
+
+    print("\n\nFinal models saved in "+outputFolder)
+
+
+
+
+def _quantize_dynamic_int8(model_fp32_path: str, model_int8_path: str, nodes_to_exclude=None):
+    quantize_dynamic(Path(model_fp32_path), Path(model_int8_path),
+                     per_channel=True, reduce_range=True, weight_type=QuantType.QUInt8, op_types_to_quantize=None,
+                     use_external_data_format = False, nodes_to_exclude=nodes_to_exclude,
+                     extra_options={"EnableSubgraph": False,
+                                    "ActivationSymmetric": False,
+                                    "WeightSymmetric": False,
+                                    "MatMulConstBOnly": True})
+
+
+def _quantize_weight_only(model_fp32_path: str, model_int_path: str, quant_config, nodes_to_exclude=None, accuracy_level=None, save_external=False):
+    model = quant_utils.load_model_with_shape_infer(Path(model_fp32_path))
+    quant = matmul_nbits_quantizer.MatMulNBitsQuantizer(
+        model,
+        accuracy_level=accuracy_level,
+        nodes_to_exclude=nodes_to_exclude, # specify a list of nodes to exclude from quantization
+        algo_config=quant_config,)
+    quant.process()
+    quant.model.save_model_to_file(model_int_path, save_external)
+
+
+def set_whisper_matmul_accuracy_level(folder: PathLike = "onnx/Whisper/Optimum/ReducedRam/Quantized/", accuracy_level = 4):
+    set_model_matmul_accuracy_level(
+        folder + "whisper_encoder_4bit.onnx",
+        folder + "whisper_encoder_4bit.onnx",
+        accuracy_level
+    )
+    set_model_matmul_accuracy_level(
+        folder + "whisper_decoder_4bit.onnx",
+        folder + "whisper_decoder_4bit.onnx",
+        accuracy_level
+    )
+    set_model_matmul_accuracy_level(
+        folder + "whisper_cache_initializer_4bit.onnx",
+        folder + "whisper_cache_initializer_4bit.onnx",
+        accuracy_level
+    )
+
+
+def set_model_matmul_accuracy_level(input_path: PathLike, output_path: PathLike, accuracy_level: int):
+    directory = os.path.dirname(output_path)
+    os.makedirs(directory, exist_ok=True)
+
+    if(output_path == input_path or (not Path(output_path).is_file())):
+        model = onnx.load(input_path)
+        graph = model.graph
+        nodes = graph.node
+
+        # We add the accuracy_level attribute to all MatMulNBits nodes in the model
+        for node in nodes:
+            if(("/MatMul_Q4" in node.name) and node.op_type == "MatMulNBits"):
+                index = 0
+                while (index < len(node.attribute)):  # for node in nodes
+                    attr = node.attribute[index]
+                    if(attr.name == "accuracy_level"):
+                        node.attribute.remove(attr)
+                        index = index -1
+                    index = index + 1
+                accuracy_level_attribute = onnx.helper.make_attribute("accuracy_level", accuracy_level, None, onnx.AttributeProto.AttributeType.INT)
+                node.attribute.append(accuracy_level_attribute)
+                print("Added accuracy level to the node: "+node.name)
+
+        onnx.save_model(model, output_path, save_as_external_data=False)
+        onnx.shape_inference.infer_shapes_path(output_path, output_path)
+        onnx.checker.check_model(output_path)
+
+
+def get_DenseReluDense_nodes(path):
+    model = onnx.load_model(path)
+
+    graph = model.graph
+    initializers = graph.initializer
+    nodes = graph.node
+
+    list = []
+    for node in nodes:
+        if(("DenseReluDense/" in node.name) and ("MatMul" in node.name)):   #DenseReluDense/wo
+            list.append(node.name)
+            print(node.name)
+    print("")
+    print("")
+    return list
+
+
+def load_pcm(path: str) -> NDArray[numpy.float32]:
+    return numpy.fromfile(path, dtype="<f4")
+
 
 
 if __name__ == '__main__':
    #convert_whisper_cache_optimum()
-   create_whisper_cache_initializer()
+   #create_whisper_cache_initializer()
+   #quantize_whisper_4bit()
+   #quantize_whisper_8bit()
+   onnx_execution.onnx_execution_whisper_cache_reduced_ram(load_pcm('onnx/audio_mono_16khz_f32le.pcm'), 'en', 16000)
