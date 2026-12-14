@@ -17,6 +17,20 @@ from onnxruntime_extensions import get_library_path
 
 from hy_mt_optimum_exporter import GPTQConfigDict
 
+generation_config = GenerationConfig.from_pretrained(
+    "openai/whisper-small"
+)
+
+SUPPRESSED_TOKENS = np.asarray(
+    generation_config.suppress_tokens,
+    dtype=np.intp
+)
+
+BEGIN_SUPPRESSED_TOKENS = np.asarray(
+    generation_config.begin_suppress_tokens,
+    dtype=np.intp
+)
+
 WHISPER_LANGUAGES = [
     "en",
     "zh",
@@ -1514,8 +1528,9 @@ def onnx_execution_whisper_cache_reduced_ram(audio_data: NDArray[np.float64] | N
     print("Initial predicted tokens:", decoderOutput[0][0].argmax(axis=-1))
     print("Initial cache shape:", decoderOutput[1].shape)'''
 
-    test = decoderOutput[0][0][-1]
-    out = test.argmax()
+    logits = decoderOutput[0][0][-1]
+    suppress_tokens(logits, True)
+    out = logits.argmax()
     result.append(out)
     # preparing decoder inputs for the next iteration
     decoder_input_ids = torch.tensor([[out]], dtype=torch.int64).numpy()  # the result is used as the sole input_id for the next iteration
@@ -1546,8 +1561,9 @@ def onnx_execution_whisper_cache_reduced_ram(audio_data: NDArray[np.float64] | N
         decoderOutput = decoder_session.run(output_names, input_feed)
         decoder_time_count = decoder_time_count + (time.time() - decoder_time)
 
-        test = decoderOutput[0][0][-1]
-        out = test.argmax()
+        logits = decoderOutput[0][0][-1]
+        suppress_tokens(logits, False)
+        out = logits.argmax()
         result.append(out)
         # preparing decoder inputs for the next iteration
         decoder_input_ids = torch.tensor([[out]], dtype=torch.int64).numpy()  # the result is used as the sole input_id for the next iteration
@@ -1582,6 +1598,11 @@ def getWhisperLanguageId(lang: str):
             return WHISPER_START_TOKEN_ID + index + 1
     return -1
 
+def suppress_tokens(logits: np.ndarray, first_text_token: bool):
+    logits[SUPPRESSED_TOKENS] = -np.inf
+
+    if first_text_token:
+        logits[BEGIN_SUPPRESSED_TOKENS] = -np.inf
 
 class ModelType(enum.Enum):
     NLLB = 1
