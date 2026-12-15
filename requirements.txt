@@ -29,3 +29,7 @@ mecab-python3==1.0.12
 ipadic==1.0.0
 mecab_ko_dic==1.0.0
 jieba==0.42.1
+librosa
+soundfile
+onnxruntime_extensions
+jiwer
