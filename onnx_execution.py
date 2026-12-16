@@ -18,6 +18,11 @@ from onnxruntime_extensions import get_library_path
 from hy_mt_optimum_exporter import GPTQConfigDict
 
 
+class ModelTypeWhisper(enum.Enum):
+    WHISPER = 1
+    WHISPER_HF = 2
+    WHISPER_TURBO_HF = 3
+
 
 class ResultCache:
     def __init__(self, max_items=1000, ttl_s=24*3600, cache_file="Cache/translation_cache.pkl", save_cache_to_file=True):
@@ -92,6 +97,10 @@ class ResultCache:
         h.update(memoryview(audio_data).cast("B"))
 
         return h.hexdigest()
+
+    def make_cache_key_whisper_hf(self, pcm, lang, sample_rate, beamsize = 1, modelType=ModelTypeWhisper.WHISPER_HF):
+        return f"hf:openai/whisper-small-v1:{lang}:{sample_rate}:{beamsize}:{modelType}:{hashlib.sha256(pcm).hexdigest()}"
+            
 
     # private helpers
     def _load_from_file(self):

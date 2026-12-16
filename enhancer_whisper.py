@@ -474,26 +474,8 @@ def test_detokenizer_dataset():
 
 
 if __name__ == '__main__':
-   #convert_whisper_cache_optimum()
-   #create_whisper_cache_initializer()
-   #quantize_whisper_4bit()
-   #quantize_whisper_8bit()
-   #onnx_execution.onnx_execution_whisper_cache_reduced_ram(load_pcm('onnx/audio_mono_16khz_f32le.pcm'), 16000, 'en')
-    '''onnx_execution_speech.compare_models_quality_multi_language(
-        initializer_quant_path="onnx/Whisper/Optimum/ReducedRam/Whisper_initializer.onnx",
-        encoder_quant_path="onnx/Whisper/Optimum/ReducedRam/Quantized/Int8/whisper_encoder_8bit.onnx",
-        decoder_quant_path="onnx/Whisper/Optimum/ReducedRam/Quantized/Int8/whisper_decoder_8bit.onnx",
-        cache_initializer_quant_path="onnx/Whisper/Optimum/ReducedRam/Quantized/Int8/whisper_cache_initializer_8bit.onnx",
-        detokenizer_quant_path="onnx/Whisper/Optimum/ReducedRam/Whisper_detokenizer.onnx",
-        modelType = onnx_execution_speech.ModelType.WHISPER, logFile = True, logFileFolder = "onnx/Whisper/Optimum/ReducedRam/Quantized/Quality/RTN8bit/",
-        logFileName = "whisper_int8"
-    )'''
-    onnx_execution_speech.compare_models_quality_multi_language(
-        initializer_quant_path="onnx/Whisper/Optimum/ReducedRam/Whisper_initializer.onnx",
-        encoder_quant_path="onnx/Whisper/Optimum/ReducedRam/Quantized/Int8Original/whisper_encoder_8bit.onnx",
-        decoder_quant_path="onnx/Whisper/Optimum/ReducedRam/Quantized/Int8Original/whisper_decoder_8bit.onnx",
-        cache_initializer_quant_path="onnx/Whisper/Optimum/ReducedRam/Quantized/Int8Original/whisper_cache_initializer_8bit.onnx",
-        detokenizer_quant_path="onnx/Whisper/Optimum/ReducedRam/Whisper_detokenizer.onnx",
-        modelType = onnx_execution_speech.ModelType.WHISPER, logFile = True, logFileFolder = "onnx/Whisper/Optimum/ReducedRam/Quantized/Quality/Original8bit/",
-        logFileName = "whisper_int8"
-    )
+    convert_whisper_cache_optimum()
+    create_whisper_cache_initializer()
+    quantize_whisper_4bit()
+    quantize_whisper_8bit()
+    onnx_execution_speech.onnx_execution_whisper_cache_reduced_ram(load_pcm('onnx/audio_mono_16khz_f32le.pcm'), 16000, 'en')
