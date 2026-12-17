@@ -4,9 +4,12 @@ import copy
 import os
 from pathlib import Path
 import datasets
-import numpy
+import librosa
+import numpy as np
 from numpy.typing import NDArray
 import onnx
+from onnx import TensorProto, numpy_helper
+from onnx import helper
 import onnxruntime
 from onnxruntime_extensions import get_library_path
 import optimum.exporters.onnx
@@ -36,12 +39,33 @@ def convert_whisper_cache_optimum():
       optimum.exporters.onnx.onnx_export_from_model(model, Path(save_directory), opset=18, optimize="O1", no_post_process=True)
 
 
+def convert_whisper_turbo_cache_optimum():
+    # Method to export Whisper to Onnx format with optimum and kv cache
+    model_name = "openai/whisper-large-v3-turbo"
+    save_directory = "onnx/WhisperTurbo/Optimum"
+
+    os.makedirs(save_directory, exist_ok=True)
+
+    if((not Path(save_directory + "/encoder_model.onnx").is_file()) or (not Path(save_directory + "/decoder_with_past_model.onnx").is_file())):
+      model = WhisperForConditionalGeneration.from_pretrained(model_name, use_cache=True, attn_implementation="eager")
+      model.eval()
+      optimum.exporters.onnx.onnx_export_from_model(model, Path(save_directory), opset=18, optimize="O1", no_post_process=True)
+
+
 # this method will be used to create Whisper_cache_initializer.onnx and Whisper_cache_initializer_batch.onnx
 def create_whisper_cache_initializer(decoder_path="onnx/Whisper/Optimum/decoder_model.onnx",
                                       model_path_out="onnx/Whisper/Optimum/ReducedRam/Whisper_cache_initializer.onnx", 
-                                      batch_size=1):
+                                      batch_size=1, turbo_model=False):
     directory = os.path.dirname(model_path_out)
     os.makedirs(directory, exist_ok=True)
+
+    decoder_layers = 4 if turbo_model else 12
+    encoder_layers = 32 if turbo_model else 12
+    hidden_size = 1280 if turbo_model else 768
+    heads = 20 if turbo_model else 12
+    head_dimension = 64
+
+
 
     if(not Path(model_path_out).is_file()):
         # Extract the decoder with `kv_cache` (without `past`) in order to obtain the components to be included in the initializer.
@@ -81,7 +105,7 @@ def create_whisper_cache_initializer(decoder_path="onnx/Whisper/Optimum/decoder_
             if(("encoder_attn/k_proj/MatMul" in node.name) or ("encoder_attn/v_proj/Add" in node.name)):
                 # `for` cycle to find the block number for this node (needed for specifying the name of the transpose output)
                 index = 0
-                for i in range(32):
+                for i in range(decoder_layers):
                     if("layers."+str(i) in node.name):
                         index = i
                 #capiamo se il nodo corrente `e un key o value
@@ -95,7 +119,7 @@ def create_whisper_cache_initializer(decoder_path="onnx/Whisper/Optimum/decoder_
                                         name="shape_"+str(count_output_shape),
                                         data_type=onnx.TensorProto.INT64,
                                         dims=[4],
-                                        vals=[batch_size, -1, 12, 64]   # A fixed batch size of 1 is used, allowing -1 to be used in place of a dynamic dimension (since a dynamic dimension cannot be specified within a reshape operation).
+                                        vals=[batch_size, -1, heads, head_dimension]   # A fixed batch size of 1 is used, allowing -1 to be used in place of a dynamic dimension (since a dynamic dimension cannot be specified within a reshape operation).
                 )
                 inputs_list.extend([shape_initializer])  # it is added to the graph's initializers
                 reshape = onnx.helper.make_node(   # the reshape is created
@@ -131,17 +155,17 @@ def create_whisper_cache_initializer(decoder_path="onnx/Whisper/Optimum/decoder_
         # Create inputs
         encoder_hidden_states = onnx.helper.make_tensor_value_info("encoder_hidden_states",
                                                             onnx.TensorProto.FLOAT,
-                                                            [batch_size, "encoder_sequence_length", 768])
+                                                            [batch_size, "encoder_sequence_length", hidden_size])
         # Create outputs
         outputs = []
-        for i in range(12):
+        for i in range(decoder_layers):
             outputs.append(onnx.helper.make_tensor_value_info("present."+str(i)+".encoder.key",
                                                             onnx.TensorProto.FLOAT,
-                                                            [batch_size, 12, "encoder_sequence_length_out", 64]))
+                                                            [batch_size, heads, "encoder_sequence_length_out", head_dimension]))
 
             outputs.append(onnx.helper.make_tensor_value_info("present."+str(i)+".encoder.value",
                                                             onnx.TensorProto.FLOAT,
-                                                            [batch_size, 12, "encoder_sequence_length_out", 64]))
+                                                            [batch_size, heads, "encoder_sequence_length_out", head_dimension]))
 
         # Create the graph (GraphProto)
         graph_def = onnx.helper.make_graph(
@@ -171,7 +195,7 @@ def create_whisper_cache_initializer(decoder_path="onnx/Whisper/Optimum/decoder_
 
 
 
-def quantize_whisper_4bit(qdq = False, quality=False, outputFolder = "onnx/Whisper/Optimum/ReducedRam/Quantized/"):
+def quantize_whisper_4bit(qdq = False, quality=False, inputFolder = "onnx/Whisper/Optimum/", outputFolder = "onnx/Whisper/Optimum/ReducedRam/Quantized/"):
     accuracy_level = 4
     quant_config = matmul_nbits_quantizer.DefaultWeightOnlyQuantConfig(
         block_size=128, # 2's exponential and >= 16 (128)
@@ -188,7 +212,7 @@ def quantize_whisper_4bit(qdq = False, quality=False, outputFolder = "onnx/Whisp
     os.makedirs(outputFolder, exist_ok=True)
 
     #quantization of encoder
-    model_fp32_path="onnx/Whisper/Optimum/encoder_model.onnx"
+    model_fp32_path=inputFolder + "encoder_model.onnx"
     model_int4_path=outputFolder + "whisper_encoder_4bit.onnx"
     if(not Path(model_int4_path).is_file()):
         _quantize_weight_only(model_fp32_path, model_int4_path, quant_config, get_DenseReluDense_nodes(model_fp32_path) if quality else None, accuracy_level, False)
@@ -198,7 +222,7 @@ def quantize_whisper_4bit(qdq = False, quality=False, outputFolder = "onnx/Whisp
 
 
     #quantization of decoder
-    model_fp32_path="onnx/Whisper/Optimum/decoder_with_past_model.onnx"
+    model_fp32_path=inputFolder + "decoder_with_past_model.onnx"
     model_int4_path=outputFolder + "whisper_decoder_4bit.onnx"
 
     if(not Path(model_int4_path).is_file()):
@@ -209,7 +233,7 @@ def quantize_whisper_4bit(qdq = False, quality=False, outputFolder = "onnx/Whisp
 
 
     #quantization of cache init
-    model_fp32_path="onnx/Whisper/Optimum/ReducedRam/Whisper_cache_initializer.onnx"
+    model_fp32_path=inputFolder + "ReducedRam/Whisper_cache_initializer.onnx"
     model_int4_path=outputFolder + "whisper_cache_initializer_4bit.onnx"
 
     if(not Path(model_int4_path).is_file()):
@@ -360,122 +384,147 @@ def get_DenseReluDense_nodes(path):
     return list
 
 
-def load_pcm(path: str) -> NDArray[numpy.float32]:
-    return numpy.fromfile(path, dtype="<f4")
+def load_pcm(path: str) -> NDArray[np.float32]:
+    return np.fromfile(path, dtype="<f4")
 
 
 
-def test_detokenizer_run(text, tokenizer, detokenizer_session):
+'''def convert_whisper_initializer_for_turbo_model(
+    model_path="Whisper_initializer.onnx",
+    model_path_out="Whisper_initializer_128.onnx"
+):
+    model = onnx.load(model_path)
+    graph = model.graph
 
-    token_ids = tokenizer.encode(
-        text,
-        add_special_tokens=False
+    # Generate the new Mel filter bank
+    mel_filters = librosa.filters.mel(
+        sr=16000,
+        n_fft=400,
+        n_mels=128,
+        fmin=0.0,
+        fmax=8000.0,
+        htk=False,
+        norm="slaney",
+        dtype=np.float32
     )
 
-    hf_text = tokenizer.decode(
-        token_ids,
-        skip_special_tokens=True,
-        clean_up_tokenization_spaces=False
-    )
+    # Replace the original Mel filter bank
+    for initializer in graph.initializer:
+        if initializer.name == "/Constant_8_output_0":
 
-    onnx_text = detokenizer_session.run(
-        ["str"],
-        {
-            "sequences": numpy.array(
-                [[token_ids]],
-                dtype=numpy.int32
+            new_initializer = numpy_helper.from_array(
+                mel_filters,
+                name=initializer.name
             )
-        }
-    )[0][0][0]
 
-    if hf_text != onnx_text:
-        print("\nMISMATCH")
-        print("Original:", repr(text))
-        print("HF:      ", repr(hf_text))
-        print("ONNX:    ", repr(onnx_text))
-        print("IDs:     ", token_ids)
-        return False
+            initializer.CopyFrom(new_initializer)
+            break
+    else:
+        raise ValueError("Mel filter bank not found")
 
-    return True
+    # Update intermediate shape metadata
+    for value_info in graph.value_info:
+        if value_info.name == "/Constant_8_output_0":
+            value_info.type.tensor_type.shape.dim[0].dim_value = 128
+
+    # Update output shape
+    for output in graph.output:
+        if output.name == "log_mel":
+            output.type.tensor_type.shape.dim[1].dim_value = 128
+
+    # Validate and save
+    onnx.checker.check_model(model, full_check=True)
+    onnx.save_model(model, model_path_out)
+
+    print("Conversion completed successfully")'''
 
 
-'''def test_detokenizer():
-    # Load Hugging Face tokenizer
-    tokenizer = WhisperTokenizer.from_pretrained("openai/whisper-small")
+def create_whisper_initializer(model_path_out=None, *, turbo=False):
+    """Write one ONNX file and return its Path. An existing output is replaced.
 
-    # Load ONNX detokenizer
-    sess_options = onnxruntime.SessionOptions()
-    sess_options.register_custom_ops_library(get_library_path())
+    Input audio_pcm: float32 [1, samples], mono 16 kHz, 320..480000 samples.
+    Output log_mel: float32 [1, (80 or 128), 3000].
+    Matches the Olive graph's frame trimming and log-domain padding.
+    """
+    bands = 128 if turbo else 80
+    path = Path(model_path_out or f"Whisper_initializer_{bands}.onnx")
 
-    detokenizer_session = onnxruntime.InferenceSession(
-        "onnx/Whisper/Optimum/ReducedRam/Whisper_detokenizer.onnx",
-        sess_options=sess_options,
-        providers=["CPUExecutionProvider"]
-    )
+    # Slaney-spaced triangular filters with area normalization.
+    step = np.log(6.4) / 27
+    mel = np.linspace(0, 15 + np.log(8) / step, bands + 2)
+    hz = np.where(mel < 15, mel * (200 / 3), 1000 * np.exp(step * (mel - 15)))
+    freqs = np.fft.rfftfreq(400, d=1 / 16000)
+    left, center, right = hz[:-2, None], hz[1:-1, None], hz[2:, None]
+    rising = (freqs - left) / (center - left)
+    falling = (right - freqs) / (right - center)
+    weights = np.maximum(0, np.minimum(rising, falling)).astype(np.float32)
+    weights *= 2 / (right - left)
 
-    sentences = [
-        "L'ONU auspica inoltre di giungere alla creazione.",
-        "L’ONU auspica inoltre di giungere alla creazione.",
-        "A fronteggiarne gli impatti.",
-        "L'acqua tracima da una sezione dell'argine.",
-        "Perché la città è così bella?",
-        "L'économie française est en difficulté.",
-        "Don't forget to close the door.",
-        "La temperatura è di 25 °C.",
-        "科学の主な目的は、科学的方法です。",
-        "今天天气很好。"
+    # Periodic Hann window, matching the float32 STFT in Olive.
+    phase = np.arange(400, dtype=np.float32) * np.float32(2 * np.pi / 400)
+    window = 0.5 - 0.5 * np.cos(phase)
+    constants = {
+        "hann": window, "mel_filters": weights,
+        "hop": np.int64(160), "fft": np.int64(400),
+        "reflect_pads": [0, 200, 0, 200], "axis2": [2], "axis3": [3],
+        "start": [0], "end": [-2], "target": [3000], "zeros": [0] * 5,
+        "eps": np.float32(1e-10), "ln10": np.float32(np.log(10)),
+        "log_range": np.float32(8), "four": np.float32(4),
+    }
+    initializers = [
+        numpy_helper.from_array(np.asarray(v, dtype=np.int64 if isinstance(v, list) else None), name=k)
+        for k, v in constants.items()
     ]
 
-    errors = 0
-    for sentence in sentences:
-        if not test_detokenizer_run(
-            sentence,
-            tokenizer,
-            detokenizer_session
-        ):
-            errors += 1
-
-    print("Total sentences:", len(sentences))
-    print("Detokenizer errors:", errors)
-
-
-def test_detokenizer_dataset():
-    # Load Hugging Face tokenizer
-    tokenizer = WhisperTokenizer.from_pretrained("openai/whisper-small")
-
-    # Load ONNX detokenizer
-    sess_options = onnxruntime.SessionOptions()
-    sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED    #ORT_DISABLE_ALL
-    sess_options.register_custom_ops_library(get_library_path())
-
-    detokenizer_session = onnxruntime.InferenceSession(
-        "onnx/Whisper/Optimum/ReducedRam/Whisper_detokenizer.onnx",
-        sess_options=sess_options,
-        providers=["CPUExecutionProvider"]
+    node = helper.make_node
+    nodes = [
+        node("Pad", ["audio_pcm", "reflect_pads"], ["padded"], mode="reflect"),
+        node("Unsqueeze", ["padded", "axis2"], ["signal"]),
+        node("STFT", ["signal", "hop", "hann", "fft"], ["spectrum"], onesided=1),
+        node("Transpose", ["spectrum"], ["bins"], perm=[0, 2, 1, 3]),
+        # Olive drops one frame twice. Combine both slices into one.
+        node("Slice", ["bins", "start", "end", "axis2"], ["trimmed"]),
+        node("Mul", ["trimmed", "trimmed"], ["squared"]),
+        node("ReduceSum", ["squared", "axis3"], ["power"], keepdims=0),
+        node("MatMul", ["mel_filters", "power"], ["mel"]),
+        node("Max", ["mel", "eps"], ["positive"]),
+        node("Log", ["positive"], ["ln"]),
+        node("Div", ["ln", "ln10"], ["log10"]),
+        node("ReduceMax", ["log10"], ["peak"], keepdims=0),
+        node("Sub", ["peak", "log_range"], ["floor"]),
+        node("Max", ["log10", "floor"], ["clipped"]),
+        # Pad the time axis to 3000 using the clip's dynamic log floor.
+        node("Shape", ["clipped"], ["frames"], start=2, end=3),
+        node("Sub", ["target", "frames"], ["remaining"]),
+        node("Concat", ["zeros", "remaining"], ["pads"], axis=0),
+        node("Pad", ["clipped", "pads", "floor"], ["fixed"], mode="constant"),
+        node("Add", ["fixed", "four"], ["shifted"]),
+        node("Div", ["shifted", "four"], ["log_mel"]),
+    ]
+    graph = helper.make_graph(
+        nodes, f"WhisperInitializer_{bands}",
+        [helper.make_tensor_value_info("audio_pcm", TensorProto.FLOAT, [1, "samples"])],
+        [helper.make_tensor_value_info("log_mel", TensorProto.FLOAT, [1, bands, 3000])],
+        initializer=initializers,
     )
-
-    dataset = datasets.load_dataset(
-        "google/fleurs",
-        "it_it",
-        split="validation"
-    )
-
-    errors = 0
-    for text in dataset["raw_transcription"]:
-        if not test_detokenizer_run(
-            text,
-            tokenizer,
-            detokenizer_session
-        ):
-            errors += 1
-
-    print("Total sentences:", len(dataset))
-    print("Detokenizer errors:", errors)'''
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    onnx.checker.check_model(model, full_check=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    onnx.save(model, path)
+    return path
 
 
 if __name__ == '__main__':
-    convert_whisper_cache_optimum()
-    create_whisper_cache_initializer()
-    quantize_whisper_4bit()
-    quantize_whisper_8bit()
-    onnx_execution_speech.onnx_execution_whisper_cache_reduced_ram(load_pcm('onnx/audio_mono_16khz_f32le.pcm'), 16000, 'en')
+    convert_whisper_turbo_cache_optimum()
+    create_whisper_cache_initializer(decoder_path="onnx/WhisperTurbo/Optimum/decoder_model.onnx", model_path_out="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_cache_initializer.onnx", turbo_model=True)
+    quantize_whisper_4bit(inputFolder = "onnx/WhisperTurbo/Optimum/", outputFolder = "onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/")
+    #quantize_whisper_8bit()
+    create_whisper_initializer(model_path_out="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_initializer_128.onnx", turbo=True)
+    onnx_execution_speech.onnx_execution_whisper_cache_reduced_ram(load_pcm('onnx/audio_mono_16khz_f32le.pcm'), 16000, 'en',
+        initializer_path="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_initializer_128.onnx",
+        encoder_path="onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit.onnx",
+        decoder_path="onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_decoder_4bit.onnx",
+        cache_initializer_path="onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_cache_initializer_4bit.onnx",
+        detokenizer_path="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_detokenizer.onnx",
+        modelType=onnx_execution_speech.ModelTypeWhisper.WHISPER_TURBO
+    )

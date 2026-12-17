@@ -2935,3 +2935,111 @@ def get_Attention_MatMul_nodes_madlad(path):
     return list
 
 
+
+
+'''def test_detokenizer_run(text, tokenizer, detokenizer_session):
+
+    token_ids = tokenizer.encode(
+        text,
+        add_special_tokens=False
+    )
+
+    hf_text = tokenizer.decode(
+        token_ids,
+        skip_special_tokens=True,
+        clean_up_tokenization_spaces=False
+    )
+
+    onnx_text = detokenizer_session.run(
+        ["str"],
+        {
+            "sequences": numpy.array(
+                [[token_ids]],
+                dtype=numpy.int32
+            )
+        }
+    )[0][0][0]
+
+    if hf_text != onnx_text:
+        print("\nMISMATCH")
+        print("Original:", repr(text))
+        print("HF:      ", repr(hf_text))
+        print("ONNX:    ", repr(onnx_text))
+        print("IDs:     ", token_ids)
+        return False
+
+    return True
+
+
+def test_detokenizer():
+    # Load Hugging Face tokenizer
+    tokenizer = WhisperTokenizer.from_pretrained("openai/whisper-small")
+
+    # Load ONNX detokenizer
+    sess_options = onnxruntime.SessionOptions()
+    sess_options.register_custom_ops_library(get_library_path())
+
+    detokenizer_session = onnxruntime.InferenceSession(
+        "onnx/Whisper/Optimum/ReducedRam/Whisper_detokenizer.onnx",
+        sess_options=sess_options,
+        providers=["CPUExecutionProvider"]
+    )
+
+    sentences = [
+        "L'ONU auspica inoltre di giungere alla creazione.",
+        "L’ONU auspica inoltre di giungere alla creazione.",
+        "A fronteggiarne gli impatti.",
+        "L'acqua tracima da una sezione dell'argine.",
+        "Perché la città è così bella?",
+        "L'économie française est en difficulté.",
+        "Don't forget to close the door.",
+        "La temperatura è di 25 °C.",
+        "科学の主な目的は、科学的方法です。",
+        "今天天气很好。"
+    ]
+
+    errors = 0
+    for sentence in sentences:
+        if not test_detokenizer_run(
+            sentence,
+            tokenizer,
+            detokenizer_session
+        ):
+            errors += 1
+
+    print("Total sentences:", len(sentences))
+    print("Detokenizer errors:", errors)
+
+
+def test_detokenizer_dataset():
+    # Load Hugging Face tokenizer
+    tokenizer = WhisperTokenizer.from_pretrained("openai/whisper-small")
+
+    # Load ONNX detokenizer
+    sess_options = onnxruntime.SessionOptions()
+    sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED    #ORT_DISABLE_ALL
+    sess_options.register_custom_ops_library(get_library_path())
+
+    detokenizer_session = onnxruntime.InferenceSession(
+        "onnx/Whisper/Optimum/ReducedRam/Whisper_detokenizer.onnx",
+        sess_options=sess_options,
+        providers=["CPUExecutionProvider"]
+    )
+
+    dataset = datasets.load_dataset(
+        "google/fleurs",
+        "it_it",
+        split="validation"
+    )
+
+    errors = 0
+    for text in dataset["raw_transcription"]:
+        if not test_detokenizer_run(
+            text,
+            tokenizer,
+            detokenizer_session
+        ):
+            errors += 1
+
+    print("Total sentences:", len(dataset))
+    print("Detokenizer errors:", errors)'''
