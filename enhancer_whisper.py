@@ -26,6 +26,8 @@ from onnx_execution_speech import ModelTypeWhisper
 
 from os import PathLike
 
+from webgpu_adapter_whisper import adapt_whisper
+
 
 def convert_whisper_cache_optimum():
     # Method to export Whisper to Onnx format with optimum and kv cache
@@ -535,12 +537,95 @@ def create_whisper_initializer(model_path_out=None, *, turbo=False):
     onnx.save(model, path)
     return path
 
+from importlib.metadata import distribution
+from pathlib import Path
+
+import onnx
+from onnx import TensorProto, helper
+
+
+def create_whisper_detokenizer(vocab_path=None, *, exact_copy=False) -> onnx.ModelProto:
+    """Use a local multilingual.tiktoken file or the one in openai-whisper.
+
+    Use exact_copy=True to omit the custom opset declaration, as in the original Olive export.
+    """
+    if vocab_path is None:
+        vocab_path = distribution("openai-whisper").locate_file(
+            "whisper/assets/multilingual.tiktoken"
+        )
+
+    # Whisper's BPE alphabet maps printable bytes to themselves and assigns
+    # the remaining bytes consecutive Unicode code points starting at 256.
+    printable = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    alphabet = {b: chr(b) for b in printable}
+    remaining = sorted(set(range(256)) - alphabet.keys())
+    alphabet.update({b: chr(256 + i) for i, b in enumerate(remaining)})
+    byte_decoder = "\n".join(f"{ord(c)}\t{b}" for b, c in alphabet.items())
+
+    vocab = []
+    with Path(vocab_path).open(encoding="ascii") as source:
+        for line in source:
+            encoded, rank = line.split()
+            if int(rank) != len(vocab):
+                raise ValueError("Expected tokens in ascending ID order starting at 0")
+            vocab.append("".join(alphabet[b] for b in b64decode(encoded)))
+    if len(vocab) != 50257 or vocab[-1] != "":
+        raise ValueError("Expected Whisper's multilingual.tiktoken vocabulary")
+    vocab.append("<|endoftext|>")
+
+    # The source uses 99 languages. Their order determines the token IDs.
+    special = """
+        endoftext startoftranscript en zh de es ru ko fr ja pt tr pl ca nl ar
+        sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi
+        ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw
+        gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk
+        nn mt sa lb my bo tl mg as tt haw ln ha ba jw su translate transcribe
+        startoflm startofprev nocaptions notimestamps
+    """.split()
+    timestamps = [f"{i / 50:.2f}" for i in range(1501)]
+    added_tokens = "\n".join(
+        f"{i}\t<|{token}|>" for i, token in enumerate(special + timestamps, 50257)
+    )
+    # Timestamp IDs are added tokens but are not skipped by this decoder.
+    special_ids = "\n".join(map(str, range(50257, 50257 + len(special))))
+
+    cast = helper.make_node(
+        "Cast", ["sequences"], ["generated_ids"], to=TensorProto.INT64
+    )
+    decoder = helper.make_node(
+        "BpeDecoder", ["generated_ids"], ["str"],
+        name="BpeDecoder_1", domain="ai.onnx.contrib",
+        added_tokens=added_tokens,
+        all_special_ids=special_ids,
+        byte_decoder=byte_decoder,
+        id_vocab="\n".join(vocab),
+        skip_special_tokens=1,
+    )
+    sequences = helper.make_tensor_value_info(
+        "sequences", TensorProto.INT32, [1, 1, "sequence_length"]
+    )
+    output = helper.make_tensor_value_info("str", TensorProto.STRING, [1, "text"])
+    graph = helper.make_graph(
+        [cast, decoder], "WhisperDetokenizer", [sequences], [output]
+    )
+    # The source leaves the default domain field unset in the protobuf.
+    opsets = [onnx.OperatorSetIdProto(version=17)]
+    if not exact_copy:
+        opsets.append(helper.make_opsetid("ai.onnx.contrib", 1))
+    model = helper.make_model(
+        graph, producer_name="nie", ir_version=9, opset_imports=opsets
+    )
+    if not exact_copy:
+        onnx.checker.check_model(model)
+    return model
+
+
 
 if __name__ == '__main__':
-    '''convert_whisper_medium_cache_optimum()
+    convert_whisper_cache_optimum()
     create_whisper_cache_initializer(decoder_path="onnx/WhisperMedium/Optimum/decoder_model.onnx", model_path_out="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_cache_initializer.onnx", model=ModelTypeWhisper.WHISPER_MEDIUM)
     quantize_whisper_4bit(inputFolder = "onnx/WhisperMedium/Optimum/", outputFolder = "onnx/WhisperMedium/Optimum/ReducedRam/Quantized/")
-    #quantize_whisper_8bit()
+    #create_whisper_detokenizer()
     create_whisper_initializer(model_path_out="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_initializer.onnx", turbo=False)
     onnx_execution_speech.onnx_execution_whisper_cache_reduced_ram(load_pcm('onnx/audio_mono_16khz_f32le.pcm'), 16000, 'en',
         initializer_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_initializer.onnx",
@@ -549,5 +634,12 @@ if __name__ == '__main__':
         cache_initializer_path="onnx/WhisperMedium/Optimum/ReducedRam/Quantized/whisper_cache_initializer_4bit.onnx",
         detokenizer_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_detokenizer.onnx",
         modelType=onnx_execution_speech.ModelTypeWhisper.WHISPER_MEDIUM
+    )
+    '''#set_model_matmul_accuracy_level("onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit_b1.onnx", "onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit_b1_4.onnx", 4)
+    #set_model_matmul_accuracy_level("onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit_b1.onnx", "onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit_b1_2.onnx", 2)
+    output_path = adapt_whisper(
+        source="onnx/Whisper/Optimum/ReducedRam/Quantized/whisper_encoder_4bit.onnx",
+        destination="onnx/Whisper/Optimum/ReducedRam/Quantized/whisper_encoder_webgpu.onnx",
+        chunks=3,
+        block32=True
     )'''
-    set_model_matmul_accuracy_level("onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit.onnx", "onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit_0.onnx", 0)
