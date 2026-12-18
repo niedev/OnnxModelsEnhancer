@@ -22,6 +22,7 @@ from onnxruntime.quantization import (
     quantize_dynamic
 )
 import onnx_execution_speech
+from onnx_execution_speech import ModelTypeWhisper
 
 from os import PathLike
 
@@ -51,19 +52,40 @@ def convert_whisper_turbo_cache_optimum():
       model.eval()
       optimum.exporters.onnx.onnx_export_from_model(model, Path(save_directory), opset=18, optimize="O1", no_post_process=True)
 
+def convert_whisper_medium_cache_optimum():
+    # Method to export Whisper to Onnx format with optimum and kv cache
+    model_name = "openai/whisper-medium"
+    save_directory = "onnx/WhisperMedium/Optimum"
+
+    os.makedirs(save_directory, exist_ok=True)
+
+    if((not Path(save_directory + "/encoder_model.onnx").is_file()) or (not Path(save_directory + "/decoder_with_past_model.onnx").is_file())):
+      model = WhisperForConditionalGeneration.from_pretrained(model_name, use_cache=True, attn_implementation="eager")
+      model.eval()
+      optimum.exporters.onnx.onnx_export_from_model(model, Path(save_directory), opset=18, optimize="O1", no_post_process=True)
 
 # this method will be used to create Whisper_cache_initializer.onnx and Whisper_cache_initializer_batch.onnx
 def create_whisper_cache_initializer(decoder_path="onnx/Whisper/Optimum/decoder_model.onnx",
                                       model_path_out="onnx/Whisper/Optimum/ReducedRam/Whisper_cache_initializer.onnx", 
-                                      batch_size=1, turbo_model=False):
+                                      batch_size=1, model=ModelTypeWhisper.WHISPER):
     directory = os.path.dirname(model_path_out)
     os.makedirs(directory, exist_ok=True)
 
-    decoder_layers = 4 if turbo_model else 12
-    encoder_layers = 32 if turbo_model else 12
-    hidden_size = 1280 if turbo_model else 768
-    heads = 20 if turbo_model else 12
-    head_dimension = 64
+    if(model == ModelTypeWhisper.WHISPER):
+        decoder_layers = 12
+        hidden_size = 768
+        heads = 12
+        head_dimension = 64
+    elif(model == ModelTypeWhisper.WHISPER_MEDIUM):
+        decoder_layers = 24
+        hidden_size = 1024
+        heads = 16
+        head_dimension = 64
+    elif(model == ModelTypeWhisper.WHISPER_TURBO):
+        decoder_layers = 4
+        hidden_size = 1280
+        heads = 20
+        head_dimension = 64
 
 
 
@@ -515,16 +537,17 @@ def create_whisper_initializer(model_path_out=None, *, turbo=False):
 
 
 if __name__ == '__main__':
-    convert_whisper_turbo_cache_optimum()
-    create_whisper_cache_initializer(decoder_path="onnx/WhisperTurbo/Optimum/decoder_model.onnx", model_path_out="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_cache_initializer.onnx", turbo_model=True)
-    quantize_whisper_4bit(inputFolder = "onnx/WhisperTurbo/Optimum/", outputFolder = "onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/")
+    '''convert_whisper_medium_cache_optimum()
+    create_whisper_cache_initializer(decoder_path="onnx/WhisperMedium/Optimum/decoder_model.onnx", model_path_out="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_cache_initializer.onnx", model=ModelTypeWhisper.WHISPER_MEDIUM)
+    quantize_whisper_4bit(inputFolder = "onnx/WhisperMedium/Optimum/", outputFolder = "onnx/WhisperMedium/Optimum/ReducedRam/Quantized/")
     #quantize_whisper_8bit()
-    create_whisper_initializer(model_path_out="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_initializer_128.onnx", turbo=True)
+    create_whisper_initializer(model_path_out="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_initializer.onnx", turbo=False)
     onnx_execution_speech.onnx_execution_whisper_cache_reduced_ram(load_pcm('onnx/audio_mono_16khz_f32le.pcm'), 16000, 'en',
-        initializer_path="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_initializer_128.onnx",
-        encoder_path="onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit.onnx",
-        decoder_path="onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_decoder_4bit.onnx",
-        cache_initializer_path="onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_cache_initializer_4bit.onnx",
-        detokenizer_path="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_detokenizer.onnx",
-        modelType=onnx_execution_speech.ModelTypeWhisper.WHISPER_TURBO
-    )
+        initializer_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_initializer.onnx",
+        encoder_path="onnx/WhisperMedium/Optimum/ReducedRam/Quantized/whisper_encoder_4bit.onnx",
+        decoder_path="onnx/WhisperMedium/Optimum/ReducedRam/Quantized/whisper_decoder_4bit.onnx",
+        cache_initializer_path="onnx/WhisperMedium/Optimum/ReducedRam/Quantized/whisper_cache_initializer_4bit.onnx",
+        detokenizer_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_detokenizer.onnx",
+        modelType=onnx_execution_speech.ModelTypeWhisper.WHISPER_MEDIUM
+    )'''
+    set_model_matmul_accuracy_level("onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit.onnx", "onnx/WhisperTurbo/Optimum/ReducedRam/Quantized/whisper_encoder_4bit_0.onnx", 0)

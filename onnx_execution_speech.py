@@ -21,8 +21,10 @@ from onnx_execution import ResultCache
 
 class ModelTypeWhisper(enum.Enum):
     WHISPER = 1
+    WHISPER_MEDIUM = 5
     WHISPER_TURBO = 4
     WHISPER_HF = 2
+    WHISPER_MEDIUM_HF = 6
     WHISPER_TURBO_HF = 3
 
 
@@ -173,9 +175,21 @@ def onnx_execution_whisper_cache_reduced_ram(audio_data: NDArray[np.float64] | N
 
     model_turbo = modelType == ModelTypeWhisper.WHISPER_TURBO
 
-    decoder_layers = 4 if model_turbo else 12
-    heads = 20 if model_turbo else 12
-    head_dimension = 64
+    if(modelType == ModelTypeWhisper.WHISPER):
+        decoder_layers = 12
+        hidden_size = 768
+        heads = 12
+        head_dimension = 64
+    elif(modelType == ModelTypeWhisper.WHISPER_MEDIUM):
+        decoder_layers = 24
+        hidden_size = 1024
+        heads = 16
+        head_dimension = 64
+    elif(modelType == ModelTypeWhisper.WHISPER_TURBO):
+        decoder_layers = 4
+        hidden_size = 1280
+        heads = 20
+        head_dimension = 64
 
     if(initializer_session is not None):
         initializer_path = initializer_session._model_path
@@ -441,7 +455,7 @@ def compare_models_quality(
     sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED    #ORT_DISABLE_ALL
     sess_options.register_custom_ops_library(get_library_path())
 
-    if(modelType == ModelTypeWhisper.WHISPER or modelType == ModelTypeWhisper.WHISPER_TURBO):
+    if(modelType == ModelTypeWhisper.WHISPER or modelType == ModelTypeWhisper.WHISPER_MEDIUM or modelType == ModelTypeWhisper.WHISPER_TURBO):
         initializer_session = onnxruntime.InferenceSession(Path(initializer_path), sess_options=sess_options, providers=providers)
         encoder_session = onnxruntime.InferenceSession(Path(encoder_path), sess_options=sess_options, providers=providers)
         decoder_session = onnxruntime.InferenceSession(Path(decoder_path), sess_options=sess_options, providers=providers)
@@ -452,7 +466,7 @@ def compare_models_quality(
     elif(modelType == ModelTypeWhisper.WHISPER_TURBO_HF):
         asr = pipeline("automatic-speech-recognition", model="openai/whisper-large-v3-turbo", device="cpu")
 
-    if(quantModelType == ModelTypeWhisper.WHISPER or quantModelType == ModelTypeWhisper.WHISPER_TURBO):
+    if(quantModelType == ModelTypeWhisper.WHISPER or quantModelType == ModelTypeWhisper.WHISPER_MEDIUM or quantModelType == ModelTypeWhisper.WHISPER_TURBO):
         initializer_session_quantized = onnxruntime.InferenceSession(Path(initializer_quant_path), sess_options=sess_options, providers=providers)
         encoder_session_quantized = onnxruntime.InferenceSession(Path(encoder_quant_path), sess_options=sess_options, providers=providers)
         decoder_session_quantized = onnxruntime.InferenceSession(Path(decoder_quant_path), sess_options=sess_options, providers=providers)
@@ -478,12 +492,12 @@ def compare_models_quality(
         transcription = dataComplete["raw_transcription"]
         try:
             # execution with normal encoder and decoder
-            if(modelType == ModelTypeWhisper.WHISPER or modelType == ModelTypeWhisper.WHISPER_TURBO):
+            if(modelType == ModelTypeWhisper.WHISPER or modelType == ModelTypeWhisper.WHISPER_MEDIUM or modelType == ModelTypeWhisper.WHISPER_TURBO):
                 result = onnx_execution_whisper_cache_reduced_ram(audio_array, sampling_rate, lang, initializer_session=initializer_session, encoder_session=encoder_session, decoder_session=decoder_session, cache_initializer_session=cache_initializer_session, detokenizer_session=detokenizer_session, log=False, cacheResults=True, modelType=modelType)
             else:
                 result = huggingface_execution_whisper(audio_array, sampling_rate, lang, asr, beam_size=beamSize, log=False, cacheResults=True, modelType=modelType)
             # execution with quantized encoder and decoder
-            if(quantModelType == ModelTypeWhisper.WHISPER or quantModelType == ModelTypeWhisper.WHISPER_TURBO):
+            if(quantModelType == ModelTypeWhisper.WHISPER or quantModelType == ModelTypeWhisper.WHISPER_MEDIUM or quantModelType == ModelTypeWhisper.WHISPER_TURBO):
                 result_quantized = onnx_execution_whisper_cache_reduced_ram(audio_array, sampling_rate, lang, initializer_session=initializer_session_quantized, encoder_session=encoder_session_quantized, decoder_session=decoder_session_quantized, cache_initializer_session=cache_initializer_quantized, detokenizer_session=detokenizer_quant_session, log=False, cacheResults=True, modelType=modelType)
             else:
                 result_quantized = huggingface_execution_whisper(audio_array, sampling_rate, lang, asr_quant, beam_size=beamSize, log=False, cacheResults=True, modelType=quantModelType)
@@ -654,7 +668,7 @@ if __name__ == '__main__':
         detokenizer_quant_path="onnx/Whisper/Optimum/ReducedRam/Whisper_detokenizer.onnx",
         modelType = ModelTypeWhisper.WHISPER_HF, quantModelType = ModelTypeWhisper.WHISPER, logFile = True, 
         logFileFolder = "onnx/Whisper/Optimum/ReducedRam/Quantized/Quality/NonQuantizedAndHfBeam5/", beamSize=5, logFileName = "whisper_normal"
-    )'''
+    )
     compare_models_quality_multi_language(
         initializer_path="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_initializer_128.onnx",
         encoder_path="onnx/WhisperTurbo/Optimum/encoder_model.onnx",
@@ -668,6 +682,20 @@ if __name__ == '__main__':
         detokenizer_quant_path="onnx/WhisperTurbo/Optimum/ReducedRam/Whisper_detokenizer.onnx",
         modelType = ModelTypeWhisper.WHISPER_TURBO, quantModelType = ModelTypeWhisper.WHISPER_TURBO, logFile = True, 
         logFileFolder = "onnx/Whisper/Optimum/ReducedRam/Quantized/Quality/TurboRTN4bit/", beamSize=1, logFileName = "whisper_turbo"
+    )'''
+    compare_models_quality_multi_language(
+        initializer_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_initializer.onnx",
+        encoder_path="onnx/WhisperMedium/Optimum/encoder_model.onnx",
+        decoder_path="onnx/WhisperMedium/Optimum/decoder_with_past_model.onnx",
+        cache_initializer_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_cache_initializer.onnx",
+        detokenizer_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_detokenizer.onnx",
+        initializer_quant_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_initializer.onnx",
+        encoder_quant_path="onnx/WhisperMedium/Optimum/ReducedRam/Quantized/whisper_encoder_4bit.onnx",
+        decoder_quant_path="onnx/WhisperMedium/Optimum/ReducedRam/Quantized/whisper_decoder_4bit.onnx",
+        cache_initializer_quant_path="onnx/WhisperMedium/Optimum/ReducedRam/Quantized/whisper_cache_initializer_4bit.onnx",
+        detokenizer_quant_path="onnx/WhisperMedium/Optimum/ReducedRam/Whisper_detokenizer.onnx",
+        modelType = ModelTypeWhisper.WHISPER_MEDIUM, quantModelType = ModelTypeWhisper.WHISPER_MEDIUM, logFile = True, 
+        logFileFolder = "onnx/WhisperMedium/Optimum/ReducedRam/Quantized/Quality/RTN4bit/", beamSize=1, logFileName = "whisper_int4"
     )
     #compare_models_quality_multi_language()
 

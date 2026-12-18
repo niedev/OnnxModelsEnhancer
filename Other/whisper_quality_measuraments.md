@@ -319,8 +319,98 @@ Relative: 0.99, Absolute: 0.94 (vs 0.94),  WER: 10.1 (vs 9.5)      (62/100 equal
 
 
 
-#### Performance:
 
-Non so perché ma la frase demo nell'app demo impiega 6.3s invece di 1.6s della versione small (anche se secondo la repo di whisper il modello turbo dovrebbe essere più veloce),
+# Whisper Medium
+
+
+## non quantized onnx:
+
+Italian: 
+Similarity absolute: 0.97,   WER: 10
+
+
+Chinese (simplified):  
+Similarity absolute: 0.81,   WER: 19
+ 
+
+Japan:  
+Similarity absolute: 0.91,   WER: 9     
+ 
+
+Spanish:  
+Similarity absolute: 0.97,   WER: 10 
+ 
+
+French:  
+Similarity absolute: 0.95,   WER: 13
+ 
+
+English:  
+Similarity absolute: 0.96,   WER: 10 
+ 
+
+Average:  
+Similarity absolute: 0.93,   WER: 11.8
+
+
+
+## RTN 4bit:
+
+Italian:  
+Relative: 0.99,  Absolute: 0.96 (vs 0.97),  WER: 10 (vs 10)    (48/100 equals) 
+ 
+
+Chinese (simplified):  
+Relative: 0.91,  Absolute: 0.80 (vs 0.81),  WER: 20 (vs 19)    (25/100 equals)
+
+
+Japan:  
+Relative: 0.95, Absolute: 0.91 (vs 0.91),  WER: 9 (vs 9)      (26/100 equals) 
+ 
+
+Spanish: 
+Relative: 0.99, Absolute: 0.97 (vs 0.97),  WER: 10 (vs 10)      (43/100 equals) 
+ 
+
+French: 
+Relative: 0.98, Absolute: 0.95 (vs 0.95),  WER: 14 (vs 13)      (46/100 equals) 
+ 
+
+English: 
+Relative: 0.99, Absolute: 0.95 (vs 0.96),  WER: 11 (vs 10)      (66/100 equals) 
+ 
+
+Average: 
+Relative: 0.97, Absolute: 0.92 (vs 0.93),  WER: 12.4 (vs 11.8)      (42/100 equals)
+
+
+
+
+# Performance:
+
+Non so perché ma la frase demo nell'app demo impiega 6.3s per Turbo e 4s per Medium invece di 1.6s della versione small (anche se secondo la repo di whisper il modello turbo dovrebbe essere più veloce),
 il consumo di RAM è di circa 1GB, ma incrementa di molto a ogni esecuzione, quindi controllare prima il codice dell'inferenza nell'app demo e cercare errori.
 Testare anche le performance dei modelli WO8bit e WO4bit, per vedere se il problema sta li.
+
+Small Original: 1.25s, 820MB RAM,   wer: 18.8
+Small WOInt4:   1.33s, 715MB RAM,  wer: 18.1
+Small WOInt8:   1.25s, 800MB RAM,   wer: 16.8
+Medium WOInt4:  4s, 1.2GB RAM,     wer: 12.4
+Turbo WOInt4:   6.7s, 1.3GB RAM,   wer: 10.1
+
+In Small WOInt8, impieghiamo 1.04s per l'esecuzione dell'encoder, e 0.5s per il decoder (10ms per parola)
+In Medium WOInt8, impieghiamo 3.14s per l'esecuzione dell'encoder, e 0.76s per il decoder (19ms per parola)
+In Whisper Turbo, impieghiamo 6.48s per l'esecuzione dell'encoder, e 0.22s per il decoder (4ms per parola)
+
+Per quanto riguarda la qualità, la frase demo di Wesa sbaglia ancora dating in small WOInt8 (anche se con migliore qualità), invece con turbo WOInt4 la trascrizione è perfetta.
+
+Probabilmente questa differenza di prestazioni è dovuta al fatto che i miglioramenti di performance di whisper turbo avvengono solo per le GPU, non per le CPU, a causa dell'encoder più grande.
+Testare le performance di modelli turbo q4 con Vulkan e Whisper.cpp
+
+Testare anche il modello whisper medium int4
+
+Come in turbo, la frase demo di Wesa, anche con Whisper Medium WO4bit, è perfetta.
+Il problema sono ancora le performance, infatti impiega dai 4s ai 6s per la frase demo.
+
+Come sospettavo, il problema delle performance deludenti dei modelli più grandi è che l'encoder è troppo grande, e la dimensione e il costo di alcune MatMul (tra 2 activation, quindi senza pesi fissi) (nelle attention) che esegue, aumenta esponenzialmente all'aumentare dei parametri.
+Quindi l'unica soluzione al momento è quella di usare OnnxRuntime con WebGpu EP nativo solo per l'encoder, e vedere se in questo modo le prestazioni migliorano, altrimenti ci penserò in futuro a una ottimizzazione seria (ma che richiede tempo) e per adesso userò il modello small WOINT8, che comunque migliora il wer di 2 punti (10% circa) senza nessun problema di prestazioni.
